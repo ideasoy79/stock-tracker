@@ -14,11 +14,21 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def load_themes():
+    """테마 → 종목 (네이버 분류) + 직접 고친 내용(theme_fix.json: 테마에서 뺄 종목)"""
     try:
         with open(os.path.join(HERE, "themes.json"), encoding="utf-8") as fp:
-            return json.load(fp)
+            th = json.load(fp)
     except Exception:
         return {}
+    try:
+        with open(os.path.join(HERE, "theme_fix.json"), encoding="utf-8") as fp:
+            fix = json.load(fp)
+        for name, codes in (fix.get("exclude") or {}).items():
+            if name in th:
+                th[name] = [c for c in th[name] if c not in set(codes)]
+    except Exception:
+        pass
+    return th
 
 
 def build(rows_by_code, themes, min_members=3):
@@ -283,7 +293,9 @@ def bench_info(bench):
         return None
     c = [r["c"] for r in bench]
     f = lambda k: round((c[-1] / c[-1 - k] - 1) * 100, 2)
-    return {"code": BENCH[0], "name": BENCH[1], "asOf": bench[-1]["d"], "close": c[-1], "ret5": f(5), "ret20": f(20), "ret60": f(60)}
+    ma20 = sum(c[-20:]) / 20
+    return {"code": BENCH[0], "name": BENCH[1], "asOf": bench[-1]["d"], "close": c[-1], "ret5": f(5), "ret20": f(20), "ret60": f(60),
+            "ma20": round(ma20), "above20": c[-1] > ma20}
 
 
 def update_picks(dates, idx, dret, snap, rows_by_code=None, bench=None):
@@ -368,7 +380,11 @@ def update_picks(dates, idx, dret, snap, rows_by_code=None, bench=None):
         order = sorted(pool, key=lambda c: r20s[c])                       # 20일 덜 오른 순
         k3 = max(1, len(order) // 3)
         role = {c: ("lag" if i < k3 else "lead" if i >= len(order) - k3 else "mid") for i, c in enumerate(order)}
-        mem, lag = pool[:5], order[:LAG_N]
+        lag = order[:LAG_N]
+        # 규칙 v2 (12/4~): 20일선 대비 +10% 이내 종목만 (과열 종목은 손익비가 안 나옴)
+        # 3년 시뮬레이션: 연 +14.8%·최대낙폭 -32.7% → 연 +23.7%·-22.3% (전반·후반 모두 개선)
+        allp = sorted([c for c in idx[x["theme"]]["members"] if dret[c][t] is not None], key=lambda c: -liq(c))
+        mem = [c for c in allp if _gap_ok(c, rows_by_code)][:5]
 
         def note(c):
             n_ = chart_note(c, rows_by_code, dret, t)
@@ -387,7 +403,7 @@ def update_picks(dates, idx, dret, snap, rows_by_code=None, bench=None):
             for m in x.get("lag", []):
                 tmap.setdefault(m["code"], [x["theme"], None])
         allc = list(dict.fromkeys(codes + lag))
-        hist.append({"date": dates[t], "themes": [x["theme"] for x in today], "stocks": codes, "lag": lag, "status": "open", "days": 0, "tmap": tmap,
+        hist.append({"date": dates[t], "themes": [x["theme"] for x in today], "stocks": codes, "lag": lag, "status": "open", "days": 0, "rule": 2, "tmap": tmap,
                      "px0": {c: close_at(c, dates[t]) for c in allc}, "px": {c: close_at(c, dates[t]) for c in allc},
                      "sr": {c: 0.0 for c in allc}})
     hist = hist[-90:]
@@ -431,11 +447,21 @@ def update_picks(dates, idx, dret, snap, rows_by_code=None, bench=None):
         summary["cmpOpen"] = {"n": len(live), "cur": round(sum(h["stocksRet"] for h in live) / len(live), 2),
                               "lag": round(sum(h["lagRet"] for h in live) / len(live), 2)}
     slim = lambda h: {k: v for k, v in h.items() if k not in ("px0",)}
-    return {"rule": "매일 제안 · 20일 상위 3테마 · 테마별 거래대금 상위 5종목 · 시장 필터(60일·20일) · 산 날부터 10거래일", "mode": "daily",
+    return {"rule": "매일 제안 · 20일 상위 3테마 · 테마별 거래대금 상위 5종목(20일선 +10% 이내) · 시장 필터(60일·20일) · 산 날부터 10거래일", "ruleV": 2, "mode": "daily",
             "lagRule": f"그림자 묶음: 같은 3테마에서 거래대금 상위 {LAG_POOL}종목 중 20일 덜 오른 {LAG_N}종목", 
             "rest": rest, "restPrev": rest_prev, "restWhy": rest_why, "hold": HOLD,
             "asOf": dates[t], "mkt60": round(mkt60 * 100, 2), "mkt20": round(mkt20 * 100, 2), "today": today, "notes": notes,
             "open": [h for h in hist if h.get("status") == "open"], "closed": [slim(h) for h in closed[-40:]], "summary": summary}
+
+
+GAP_MAX = 10.0   # 묶음 종목: 20일선 대비 +10% 이내
+
+
+def _gap_ok(code, rows_by_code):
+    cl = [r["c"] for r in ((rows_by_code or {}).get(code) or [])]
+    if len(cl) < 25:
+        return False
+    return cl[-1] <= sum(cl[-20:]) / 20 * (1 + GAP_MAX / 100)
 
 
 def chart_note(code, rows_by_code, dret, t):
@@ -443,7 +469,8 @@ def chart_note(code, rows_by_code, dret, t):
     rows = (rows_by_code or {}).get(code) or []
     cl = [r["c"] for r in rows]
     out = {"code": code, "ret20": round(_mcum(dret[code], t - 20, t) * 100, 1)}
-    if len(cl) < 25:
+    if len(cl) < 25:   # 상장한 지 얼마 안 된 종목 — 값이 비어 앱에 NaN이 뜨던 문제
+        out.update({"close": cl[-1] if cl else None, "state": "판단 보류", "note": "상장 25거래일 미만이라 차트 판단을 아직 못 해요.", "stop": None})
         return out
     c = cl[-1]
     ma5 = sum(cl[-5:]) / 5

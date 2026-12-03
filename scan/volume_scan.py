@@ -217,6 +217,8 @@ class KIS:
             end = datetime.strptime(oldest, "%Y%m%d").date() - timedelta(days=1)
         return [rows[k] for k in sorted(rows)][-count:]
 
+    max_d = None   # 스캔 기준일 (이보다 뒤 날짜의 수급은 버림)
+
     def investor(self, code):
         """최근 30거래일 투자자별 순매수 (수량)"""
         js = self.get("/uapi/domestic-stock/v1/quotations/inquire-investor", "FHKST01010900",
@@ -227,7 +229,13 @@ class KIS:
             if not d:
                 continue
             num = lambda k: int(float(x.get(k) or 0))
-            out[f"{d[:4]}-{d[4:6]}-{d[6:]}"] = {"frgn": num("frgn_ntby_qty"), "orgn": num("orgn_ntby_qty"), "prsn": num("prsn_ntby_qty")}
+            row = {"frgn": num("frgn_ntby_qty"), "orgn": num("orgn_ntby_qty"), "prsn": num("prsn_ntby_qty")}
+            dd = f"{d[:4]}-{d[4:6]}-{d[6:]}"
+            if not any(row.values()):          # 아직 집계 전(0·0·0)인 날은 버림 → '오늘 수급 0억' 방지
+                continue
+            if self.max_d and dd > self.max_d:  # 스캔 기준일보다 뒤 날짜(장중 잠정치)는 버림
+                continue
+            out[dd] = row
         return out
 
     def status(self, code):
@@ -482,17 +490,50 @@ def us_market():
     return out
 
 
+def expected_base(now):
+    """지금 시점에 있어야 할 '마지막 확정 종가' 날짜 (주말만 고려 · 휴장일이면 하루 더 돌 뿐 문제없음)"""
+    d = now.date()
+    if not (now.weekday() < 5 and (now.hour, now.minute) >= (15, 40)):
+        d -= timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d.strftime("%Y-%m-%d")
+
+
+def already_fresh():
+    """예약 실행이 여러 번 걸려 있어서, 이미 최신 결과가 있으면 건너뜀 (수동 실행 FORCE=1 은 항상 실행)"""
+    if os.environ.get("FORCE") == "1":
+        return False
+    try:
+        with open(OUT, encoding="utf-8") as fp:
+            old = json.load(fp)
+    except Exception:
+        return False
+    want = expected_base(datetime.now(KST))
+    if old.get("baseDate") == want and not old.get("intraday"):
+        print(f"[건너뜀] 이미 {want} 종가 기준 결과가 있어요 (수동 실행하면 다시 계산)", flush=True)
+        try:
+            open("/tmp/scan_skipped", "w").write(want)   # 텔레그램 중복 방지용 표시
+        except Exception:
+            pass
+        return True
+    return False
+
+
 def main():
     t0 = time.time()
+    if already_fresh():
+        return
     init_kis()
     universe = [s for s in get_universe() if not is_excluded(s["name"], s["code"])]
     print(f"[대상] 보통주 {len(universe)}개", flush=True)
 
     hits, base_dates, fails, srcs = [], {}, 0, {}
-    # 장중(평일 09:00~20:10)에 수동 실행하면 오늘 봉은 아직 미확정 → 어제까지만으로 계산
+    # 장중(평일 09:00~15:40)에 실행하면 오늘 봉은 아직 미확정 → 어제까지만으로 계산
+    # (전에는 20:10까지 장중으로 봐서, 저녁 6시대에 돈 스캔이 하루 전 숫자를 냈음)
     now = datetime.now(KST)
     today_s = now.strftime("%Y-%m-%d")
-    intraday = now.weekday() < 5 and (9, 0) <= (now.hour, now.minute) < (20, 10)
+    intraday = now.weekday() < 5 and (9, 0) <= (now.hour, now.minute) < (15, 40)
     if intraday:
         print(f"[주의] 장중 실행({now:%H:%M}) → 오늘({today_s}) 봉은 빼고 어제 종가 기준으로 계산", flush=True)
     names = {s["code"]: s["name"] for s in universe}
@@ -530,6 +571,8 @@ def main():
                 print(f"  … {k}/{len(universe)}  (신호 {len(hits)})", flush=True)
 
     base = max(base_dates, key=base_dates.get) if base_dates else None
+    if kis:
+        kis.max_d = base
 
     # 신호 종목만 수급(기관·외국인)과 종목상태(관리·경고·정지) 추가 조회
     if kis and hits:
