@@ -1,10 +1,14 @@
 # 생각콩 × AI 주식 트래커 — 거래량 급증 자동 스캔
-# 평일 20:40(KST) 애프터마켓 마감 뒤 실행 → scan/latest.json 갱신 → 트래커가 자동으로 불러옴 → 텔레그램 저녁 요약
+# 평일 20:40(KST) 실행 → scan/latest.json 갱신 → 트래커가 자동으로 불러옴 → 텔레그램 저녁 요약
+# GitHub 예약 실행은 몇 시간씩 밀리거나 빠지기도 해서 22:10·다음 날 05:50에 한 번씩 더 걸어 둠
+# (이미 그날 종가 결과가 있으면 스캔이 바로 끝나고, 텔레그램도 다시 보내지 않아요)
 name: volume-scan
 
 on:
   schedule:
-    - cron: "40 11 * * 1-5"   # UTC 11:40 = KST 20:40, 월~금 (애프터마켓 20:00 마감 뒤)
+    - cron: "40 11 * * 1-5"   # UTC 11:40 = KST 20:40, 월~금
+    - cron: "10 13 * * 1-5"   # UTC 13:10 = KST 22:10, 월~금 (위 실행이 밀렸거나 빠졌을 때)
+    - cron: "50 20 * * 0-4"   # UTC 일~목 20:50 = KST 월~금 05:50 (아침 7:50 전에 전날 종가가 꼭 들어오게)
   workflow_dispatch:          # Actions 탭에서 [Run workflow] 로 수동 실행 가능
 
 permissions:
@@ -38,6 +42,7 @@ jobs:
           DART_KEY: ${{ secrets.DART_KEY }}
           NAVER_CLIENT_ID: ${{ secrets.NAVER_CLIENT_ID }}          # 뉴스 연결 (없으면 구글 뉴스 RSS)
           NAVER_CLIENT_SECRET: ${{ secrets.NAVER_CLIENT_SECRET }}
+          FORCE: ${{ github.event_name == 'workflow_dispatch' && '1' || '' }}   # 수동 실행은 항상 다시 계산
         run: python scan/volume_scan.py
 
       - name: 결과 저장(커밋)
@@ -50,7 +55,7 @@ jobs:
           if [ -f scan/review_state.json ]; then git add scan/review_state.json; fi
           if [ -f scan/watch_state.json ]; then git add scan/watch_state.json; fi
           git diff --cached --quiet && echo "변경 없음" && exit 0
-          git commit -m "scan: $(date -u +%F) 거래량 급증 스캔"
+          git commit -m "scan: $(TZ=Asia/Seoul date +%F) 거래량 급증 스캔"
           for i in 1 2 3; do
             git pull --rebase -X theirs origin main && git push && exit 0
             echo "push 재시도 $i"; sleep 5
@@ -65,5 +70,6 @@ jobs:
           FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
         run: |
           if [ -z "$TELEGRAM_BOT_TOKEN" ]; then echo "봇 토큰 없음 → 건너뜀"; exit 0; fi
+          if [ -f /tmp/scan_skipped ]; then echo "이미 보낸 결과 → 건너뜀"; exit 0; fi
           pip install -q firebase-admin || true
           python scan/notify.py evening || echo "알림 실패(스캔 결과에는 영향 없음)"
