@@ -1997,6 +1997,15 @@
 "t": "주식등의대량보유상황보고서(약식)",
 "url": "https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20261204000375"
 }
+],
+"117730": [
+{
+"d": "2026-12-10",
+"k": "good",
+"lab": "공급계약",
+"t": "단일판매ㆍ공급계약체결",
+"url": "https://dart.fss.or.kr/dsaf001/main.do?rcpNo=20261210900192"
+}
 ]
 },
 "dartBackfill": "2026-11-27",
