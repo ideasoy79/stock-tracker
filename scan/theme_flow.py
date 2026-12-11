@@ -146,8 +146,12 @@ def daily_payload(rows_by_code, themes, top=40, bench=None):
             "hot": [x for x in items if x["phase"] == "과열 주의"][:12]}
 
 
-def quad(r60, r20):
-    return "주도" if r60 > 0 and r20 > 0 else "과열·눌림" if r60 > 0 else "부상" if r20 > 0 else "소외"
+def quad(r60, r20, m60=0.0, m20=0.0):
+    """지도 칸 — 시장 평균(테마 262개 평균) 대비로 나눔 (12/11~)
+    3년 검증(다음 10거래일, 시장 대비): 주도 +0.28%p · 부상 +0.18 · 소외 -0.09 · 과열·눌림 -0.29
+    (절대 수익률로 나눌 때는 주도 -0.10 · 부상 -0.02 · 소외 -0.24 · 과열·눌림 -0.50 — 급락 뒤 반등장에선 다 '부상'이 됐음)"""
+    x, y = r60 - m60, r20 - m20
+    return "주도" if x > 0 and y > 0 else "과열·눌림" if x > 0 else "부상" if y > 0 else "소외"
 
 
 def theme_map(dates, idx, picks=(), n=24, trail=(10, 5, 0), dret=None):
@@ -184,26 +188,27 @@ def theme_map(dates, idx, picks=(), n=24, trail=(10, 5, 0), dret=None):
         if p in idx and p not in chosen:
             chosen.append(p)
     r = lambda v: round(v * 100, 1)
+    names = list(idx)
+    avg = lambda a, b: sum(cum(idx[k]["ret"], a, b) for k in names) / len(names)
+    mk = [[r(avg(t - b - 60, t - b)), r(avg(t - b - 20, t - b))] for b in trail]
+    m60, m20 = mk[-1]
     items = []
     for k in chosen:
         ret = idx[k]["ret"]
         tr = [[r(cum(ret, t - b - 60, t - b)), r(cum(ret, t - b - 20, t - b))] for b in trail]
         x, y = tr[-1]
-        items.append({"theme": k, "x": x, "y": y, "q": quad(x, y), "tr": tr[:-1], "pick": k in picks,
+        items.append({"theme": k, "x": x, "y": y, "q": quad(x, y, m60, m20), "tr": tr[:-1], "pick": k in picks,
                       "amt": round(amt20[k] / 1e8), "n": len(idx[k]["members"])})
-    names = list(idx)
-    avg = lambda a, b: sum(cum(idx[k]["ret"], a, b) for k in names) / len(names)
-    mk = [[r(avg(t - b - 60, t - b)), r(avg(t - b - 20, t - b))] for b in trail]
     cnt = {}
     for k in names:
-        q = quad(cum(idx[k]["ret"], t - 60, t), cum(idx[k]["ret"], t - 20, t))
+        q = quad(r(cum(idx[k]["ret"], t - 60, t)), r(cum(idx[k]["ret"], t - 20, t)), m60, m20)
         cnt[q] = cnt.get(q, 0) + 1
     for it in items:
         it.update(contrib(idx[it["theme"]]["members"], dret, t))
         it["ind"] = _ind_of(it["theme"])
-    out = {"asOf": dates[t], "items": items, "mkt": {"x": mk[-1][0], "y": mk[-1][1], "tr": mk[:-1]}, "count": cnt, "total": len(names)}
+    out = {"asOf": dates[t], "items": items, "mkt": {"x": mk[-1][0], "y": mk[-1][1], "tr": mk[:-1]}, "count": cnt, "total": len(names), "rel": True}
     try:
-        out["ind"] = industry_map(dates, idx, dret, picks, trail)
+        out["ind"] = industry_map(dates, idx, dret, picks, trail, (m60, m20))
     except Exception as e:
         print(f"[산업 지도] 실패: {e}", flush=True)
     return out
@@ -230,7 +235,7 @@ def contrib(members, dret, t):
     return {"c1": top(1), "c5": top(5)}
 
 
-def industry_map(dates, idx, dret, picks=(), trail=(10, 5, 0)):
+def industry_map(dates, idx, dret, picks=(), trail=(10, 5, 0), mkt=(0.0, 0.0)):
     """산업 지도: 테마를 산업으로 묶고(industries.py), 산업 지수 = 소속 종목(중복 제거) 일간 수익률 평균.
     산업마다 소속 테마 전체의 위치(60일·20일)도 함께 — 앱에서 산업을 누르면 그 산업의 테마 지도로 내려감"""
     import industries
@@ -255,14 +260,14 @@ def industry_map(dates, idx, dret, picks=(), trail=(10, 5, 0)):
         for k in ths:
             kr = idx[k]["ret"]
             ktr = [[r(cum(kr, t - b - 60, t - b)), r(cum(kr, t - b - 20, t - b))] for b in trail]
-            it = {"theme": k, "x": ktr[-1][0], "y": ktr[-1][1], "q": quad(ktr[-1][0], ktr[-1][1]), "tr": ktr[:-1], "pick": k in picks,
+            it = {"theme": k, "x": ktr[-1][0], "y": ktr[-1][1], "q": quad(ktr[-1][0], ktr[-1][1], *mkt), "tr": ktr[:-1], "pick": k in picks,
                   "amt": round(sum(idx[k]["amt"][t - 19:t + 1]) / 20 / 1e8), "n": len(idx[k]["members"]), "ind": name,
                   "r1": r(cum(kr, t - 1, t)), "r5": r(cum(kr, t - 5, t))}
             it.update(contrib(idx[k]["members"], dret, t))
             sub.append(it)
         sub.sort(key=lambda a: -a["y"])
         x, y = tr[-1]
-        out.append({"theme": name, "desc": industries.DESC.get(name, ""), "x": x, "y": y, "q": quad(x, y), "tr": tr[:-1],
+        out.append({"theme": name, "desc": industries.DESC.get(name, ""), "x": x, "y": y, "q": quad(x, y, *mkt), "tr": tr[:-1],
                     "pick": any(k in picks for k in ths), "amt": round(amt / 1e8), "n": len(mem), "nt": len(ths),
                     "r1": r(cum(ret, t - 1, t)), "r5": r(cum(ret, t - 5, t)), "themes": sub})
     out.sort(key=lambda a: -a["y"])

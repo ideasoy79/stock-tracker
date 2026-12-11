@@ -380,6 +380,78 @@ def tag_themes(hits, tp):
         h["themes"] = [{"t": n, "r": ranks[n], "pick": n in picks} for n in names]
 
 
+FLOW_HIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "flows_hist.json")
+_FH = None
+
+
+def _fix_hist(key, rows):
+    """지난 날짜 수급을 저장해 두고, 다시 계산한 값이 달라지면 'rev'(수정됨) 표시 — 저장 값은 새 값으로 갱신"""
+    global _FH
+    if _FH is None:
+        try:
+            _FH = json.load(open(FLOW_HIST, encoding="utf-8"))
+        except Exception:
+            _FH = {}
+    h = _FH.setdefault(key, {})
+    out = []
+    for r in rows:
+        old = h.get(r["d"])
+        x = dict(r)
+        if old:
+            dif = max(abs((r.get(k) or 0) - (old.get(k) or 0)) for k in ("frgn", "orgn"))
+            if dif >= 10 and dif >= 0.01 * max(abs(old.get("frgn") or 0), abs(old.get("orgn") or 0), 1):
+                x["rev"] = True
+                x["prev"] = {k: old.get(k) for k in ("frgn", "orgn")}
+            elif old.get("rev"):
+                x["rev"] = True
+                x["prev"] = old.get("prev")
+        h[r["d"]] = {k: x.get(k) for k in ("frgn", "orgn", "prsn", "rev", "prev") if x.get(k) is not None}
+        out.append(x)
+    for d in sorted(h)[:-40]:           # 최근 40일만 보관
+        h.pop(d, None)
+    return out
+
+
+def save_flow_hist():
+    if _FH is not None:
+        with open(FLOW_HIST, "w", encoding="utf-8") as fp:
+            json.dump(_FH, fp, ensure_ascii=False, separators=(",", ":"))
+
+
+def market_investors(base=None, n=10):
+    """코스피·코스닥 시장 전체 투자자별 순매수(억 원, 거래소 집계) — 네이버 금융 '투자자별 매매동향' 일별 표
+    열 순서: 날짜 · 개인 · 외국인 · 기관계 · …  (확정 전 장중 값은 base 이후 날짜라 버림)"""
+    out = {"src": "naver"}
+    bz = (base or datetime.now(KST).strftime("%Y-%m-%d")).replace("-", "")
+    for key, sosok in (("kospi", "01"), ("kosdaq", "02")):
+        rows = []
+        try:
+            r = requests.get("https://finance.naver.com/sise/investorDealTrendDay.naver",
+                             params={"bizdate": bz, "sosok": sosok, "page": 1},
+                             headers={"User-Agent": "Mozilla/5.0", "Referer": "https://finance.naver.com/sise/"}, timeout=15)
+            html = r.content.decode("euc-kr", "ignore")
+            for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S):
+                m = re.search(r'class="date2"[^>]*>\s*(\d{2})\.(\d{2})\.(\d{2})', tr)
+                if not m:
+                    continue
+                nums = [int(x.replace(",", "")) for x in re.findall(r">\s*([-+]?\d[\d,]*)\s*<", tr[m.end():])]
+                if len(nums) < 3:
+                    continue
+                d = f"20{m.group(1)}-{m.group(2)}-{m.group(3)}"
+                if base and d > base:
+                    continue
+                rows.append({"d": d, "prsn": nums[0], "frgn": nums[1], "orgn": nums[2]})
+        except Exception as e:
+            print(f"[시장 수급] {key} 실패: {e}", flush=True)
+        rows = sorted({x["d"]: x for x in rows}.values(), key=lambda x: x["d"])[-n:]
+        if rows:
+            l = rows[-1]
+            print(f"[시장 수급] {key} {len(rows)}일 · {l['d']} 개인 {l['prsn']:,} · 외국인 {l['frgn']:,} · 기관 {l['orgn']:,} (억)", flush=True)
+        out[key] = _fix_hist(key, rows)
+    out["asOf"] = max([x["d"] for k in ("kospi", "kosdaq") for x in out.get(k) or []] or [None]) if any(out.get(k) for k in ("kospi", "kosdaq")) else None
+    return out if out["asOf"] else None
+
+
 def flows(tp, keep, names, top_mkt=40, per_theme=5, cache=None):
     """외국인·기관 순매수(억 원, 수량 × 그날 종가로 환산) — KIS 종목별 투자자 동향
     - 시장: 최근 20일 거래대금 상위 40종목 합산(시장 전체가 아니라 대형주 흐름의 근사)
@@ -401,15 +473,33 @@ def flows(tp, keep, names, top_mkt=40, per_theme=5, cache=None):
     def won(c, d, q):
         p = px.get(c, {}).get(d)
         return q * p / 1e8 if p else 0.0
-    mk = sorted(keep, key=lambda c: -liq[c])[:top_mkt]
+    # 날짜마다 '그날 기준' 거래대금 상위 40종목으로 합산 → 다음 날 다시 계산해도 지난 날짜 값이 안 바뀜 (12/11~)
+    all_d = sorted({r["d"] for rows in keep.values() for r in rows[-8:]})[-5:]
+
+    def top_at(d):
+        lq = {}
+        for c, rows in keep.items():
+            ix = [i for i, r in enumerate(rows) if r["d"] <= d]
+            if ix:
+                j = ix[-1]
+                lq[c] = sum(r.get("a", 0) for r in rows[max(0, j - 19):j + 1])
+        return sorted(lq, key=lambda c: -lq[c])[:top_mkt]
     days = {}
-    for c in mk:
-        for d, v in inv(c).items():
-            z = days.setdefault(d, {"frgn": 0.0, "orgn": 0.0, "prsn": 0.0})
-            for k in z:
-                z[k] += won(c, d, v[k])
+    for d in all_d:
+        z = {"frgn": 0.0, "orgn": 0.0, "prsn": 0.0}
+        got = False
+        for c in top_at(d):
+            v = inv(c).get(d)
+            if v:
+                got = True
+                for k in z:
+                    z[k] += won(c, d, v[k])
+        if got:
+            days[d] = z
     ds = sorted(days)[-5:]
     market = [{"d": d, **{k: round(v, 1) for k, v in days[d].items()}} for d in ds]
+    mk = top_at(ds[-1]) if ds else []
+    market = _fix_hist("mkt40", market)
     mp = tp.get("map") or {}
     want = [x["theme"] for x in mp.get("items") or []] + [x["theme"] for x in (tp.get("picks") or {}).get("today") or []]
     themes = {}
@@ -644,6 +734,15 @@ def main():
         print(f"[뉴스] 실패(스캔에는 영향 없음): {e}", flush=True)
     print(f"[눌림] 재상승 신호 {len(pbs['trigger'])} · 되돌림 진행 {len(pbs['setup'])}", flush=True)
     try:
+        mfl = market_investors(base)
+    except Exception as e:
+        mfl = None
+        print(f"[시장 수급] 실패(스캔에는 영향 없음): {e}", flush=True)
+    try:
+        save_flow_hist()
+    except Exception as e:
+        print(f"[수급 이력] 저장 실패: {e}", flush=True)
+    try:
         st_tbl = stock_table(keep, names)
         print(f"[종목표] {len(st_tbl)}종목", flush=True)
     except Exception as e:
@@ -668,6 +767,7 @@ def main():
         "dart": dt,
         "news": nw,
         "flows": fl,
+        "mflows": mfl,
         "watch": wt,
         "stocks": st_tbl,
         "names": {c: names[c] for c in (interest | set((dt or {}).get("items", {}))

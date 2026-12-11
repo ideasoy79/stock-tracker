@@ -235,7 +235,9 @@ def run(keep, names, kis=None, dt=None, tp=None, bench=None, inv_cache=None):
                 v *= 1 + x
             return v - 1
         x60, x20, x5 = cum(60), cum(20), cum(5)
-        q = None if x60 is None else ("주도" if x60 > 0 and x20 > 0 else "과열·눌림" if x60 > 0 else "부상" if x20 > 0 else "소외")
+        mk = ((tp or {}).get("map") or {}).get("mkt") or {}      # 시장 평균(%) 대비로 칸을 나눔 (12/11~)
+        m60, m20 = (mk.get("x") or 0) / 100, (mk.get("y") or 0) / 100
+        q = None if x60 is None else _tf.quad(x60, x20, m60, m20)
         timing = q == "주도"
         rows = []
         for s in t["stocks"]:
