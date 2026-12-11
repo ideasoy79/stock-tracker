@@ -7,7 +7,15 @@
  *   GET /ohlc?code=005930&count=140  → 일봉   { code, src, rows:[{d,o,h,l,c,v,a}] }   (a = 실제 거래대금, KIS일 때)
  *   GET /investor?code=005930        → 수급   { code, rows:[{d,frgn,orgn,prsn}] }     (KIS 전용, 최근 30거래일 순매수 수량)
  *   GET /status?code=005930          → 상태   { code, stat, halt }                    (KIS 전용, 51관리 52위험 53경고 54주의 58정지 59과열)
- *   GET /health                      → { ok, kis }
+ *   GET /health                      → { ok, kis, scan }
+ *   POST /scan                       → GitHub 스캔(volume-scan) 지금 실행  (GH_TOKEN 필요 · 10분에 한 번)
+ *
+ * 저녁 스캔 예약 (GitHub 예약 실행이 밀리거나 빠지는 문제 대비):
+ *   Worker → Settings → Triggers → Cron Triggers 에 아래 3개 추가 (UTC 기준)
+ *     50 11 * * 1-5   (KST 20:50)   ·   20 13 * * 1-5   (KST 22:20)   ·   0 21 * * 0-4   (KST 다음 날 06:00)
+ *   예약 시각마다 scan/latest.json 기준일을 보고, 직전 영업일 종가가 아니면 그때만 스캔을 실행해요.
+ * GitHub 토큰: Settings → Variables and Secrets → Add → GH_TOKEN (Type: Secret)
+ *   (github.com → Settings → Developer settings → Fine-grained tokens → 저장소 stock-tracker 하나만 · Actions: Read and write)
  *
  * 배포: Cloudflare → Workers & Pages → Create → Worker → 이 코드 붙여넣기 → Deploy
  * 한국투자증권 키 등록: Worker → Settings → Variables and Secrets → Add
@@ -20,7 +28,7 @@ const KIS_BASE = "https://openapi.koreainvestment.com:9443";
 
 const cors = {
   "Access-Control-Allow-Origin": ALLOW_ORIGIN,
-  "Access-Control-Allow-Methods": "GET, OPTIONS",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type",
 };
 const json = (data, status = 200, extra = {}) =>
@@ -108,7 +116,50 @@ async function cached(keyStr, maxAge, ctx, make) {
   return resp;
 }
 
+/* ── 스캔 실행 (GitHub Actions workflow_dispatch) ── */
+const GH_REPO = "ideasoy79/stock-tracker";
+async function dispatchScan(env) {
+  const repo = env.GH_REPO || GH_REPO;
+  const r = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/volume-scan.yml/dispatches`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${env.GH_TOKEN}`, Accept: "application/vnd.github+json", "User-Agent": "stock-tracker-worker", "X-GitHub-Api-Version": "2022-11-28" },
+    body: JSON.stringify({ ref: "main" }),
+  });
+  if (r.status !== 204) throw new Error("GitHub " + r.status + " " + (await r.text()).slice(0, 200));
+  return true;
+}
+// 지금 있어야 할 '직전 영업일 종가' 날짜 (KST 21:10 이후면 오늘) — 주말만 고려
+function expectedBase() {
+  const k = kstToday();
+  const d = new Date(Date.UTC(k.getUTCFullYear(), k.getUTCMonth(), k.getUTCDate()));
+  const wd = d.getUTCDay(), min = k.getUTCHours() * 60 + k.getUTCMinutes();
+  if (!(wd >= 1 && wd <= 5 && min >= 21 * 60 + 10)) d.setUTCDate(d.getUTCDate() - 1);
+  while (d.getUTCDay() === 0 || d.getUTCDay() === 6) d.setUTCDate(d.getUTCDate() - 1);
+  return d.toISOString().slice(0, 10);
+}
+async function scanBase(env) {
+  const repo = env.GH_REPO || GH_REPO;
+  const r = await fetch(`https://raw.githubusercontent.com/${repo}/main/scan/latest.json?t=${Date.now()}`, { cf: { cacheTtl: 0 } });
+  if (!r.ok) return null;
+  const head = (await r.text()).slice(0, 400);
+  const m = head.match(/"baseDate"\s*:\s*"(\d{4}-\d{2}-\d{2})"/);
+  return m ? m[1] : null;
+}
+async function scanLock(ctx, sec) {           // 10분 안에 다시 누르면 막음
+  const cache = caches.default, key = new Request("https://cache.local/scan-lock");
+  if (await cache.match(key)) return false;
+  ctx.waitUntil(cache.put(key, new Response("1", { headers: { "Cache-Control": `public, max-age=${sec}` } })));
+  return true;
+}
+
 export default {
+  async scheduled(event, env, ctx) {
+    if (!env.GH_TOKEN) return;
+    const base = await scanBase(env), want = expectedBase();
+    if (base && base >= want) return;          // 이미 최신이면 아무것도 안 함
+    if (!(await scanLock(ctx, 600))) return;
+    await dispatchScan(env);
+  },
   async fetch(request, env, ctx) {
     if (request.method === "OPTIONS") return new Response(null, { headers: cors });
     const url = new URL(request.url);
@@ -117,7 +168,15 @@ export default {
     const needCode = () => (/^[0-9A-Z]{6}$/.test(code) ? null : json({ error: "code는 6자리 종목코드" }, 400));
 
     try {
-      if (url.pathname === "/health") return json({ ok: true, kis: hasKis });
+      if (url.pathname === "/health") return json({ ok: true, kis: hasKis, scan: !!env.GH_TOKEN });
+
+      if (url.pathname === "/scan") {
+        if (request.method !== "POST") return json({ error: "POST로 보내 주세요" }, 405);
+        if (!env.GH_TOKEN) return json({ error: "GH_TOKEN이 등록되지 않았어요", setup: true }, 501);
+        if (!(await scanLock(ctx, 600))) return json({ error: "10분 안에 이미 실행했어요. 조금 뒤 다시 눌러 주세요", busy: true }, 429);
+        await dispatchScan(env);
+        return json({ ok: true, want: expectedBase() });
+      }
 
       if (url.pathname === "/ohlc") {
         const bad = needCode(); if (bad) return bad;
@@ -159,6 +218,6 @@ export default {
     } catch (e) {
       return json({ error: String(e.message || e), code }, 502);
     }
-    return json({ error: "not found", usage: ["/ohlc?code=005930", "/investor?code=005930", "/status?code=005930", "/health"] }, 404);
+    return json({ error: "not found", usage: ["/ohlc?code=005930", "/investor?code=005930", "/status?code=005930", "/health", "POST /scan"] }, 404);
   },
 };
