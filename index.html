@@ -735,7 +735,7 @@ const SETUP_HTML='<h3>"지금 다시 계산" 설정 (한 번만)</h3><ol class="
   +'<li>Repository access: <b>Only select repositories → stock-tracker</b> · Permissions → Repository → <b>Actions: Read and write</b> → Generate → 토큰 복사</li>'
   +'<li>Cloudflare → Workers → 시세 서버 → Settings → Variables and Secrets → Add → Type <b>Secret</b> · 이름 <b>GH_TOKEN</b> · 값에 붙여넣기 → Deploy</li>'
   +'<li>같은 Worker → Edit code → 저장소의 worker/stock-proxy.js 새 코드로 바꾸고 Deploy</li>'
-  +'<li>Settings → Triggers → Cron Triggers에 3개 추가: <b>50 11 * * 1-5</b> · <b>20 13 * * 1-5</b> · <b>0 21 * * 0-4</b></li></ol>'
+  +'<li>Settings → Trigger events → Cron Triggers에 4개 추가 (요일은 영어 이름으로): <b>50 11 * * MON-FRI</b> · <b>20 13 * * MON-FRI</b> · <b>0 21 * * SUN-THU</b> · 아침 알림 <b>40 22 * * SUN-THU</b></li></ol>'
   +'<p class="note">토큰은 Worker 비밀 변수에만 두고, 트래커 화면·채팅·스크린샷에는 넣지 마세요. 설정 전에는 아래 버튼으로 GitHub에서 직접 실행해요.</p>'
   +'<a class="btn s" href="'+'https://github.com/ideasoy79/stock-tracker/actions/workflows/volume-scan.yml'+'" target="_blank" rel="noopener" style="margin-top:8px">GitHub에서 직접 실행 (Run workflow)</a>';
 async function rescan(){const w=worker();if(!w){sheet(SETUP_HTML);return;}
@@ -880,7 +880,9 @@ const _saveAppLocal=saveApp;saveApp=function(a){_saveAppLocal(a);markDirty();};
 function syncPrices(){if(!D||!D.stocks)return;const R=recs();let ch=0;R.forEach(r=>{if(!isAct(r))return;const c=codeIn(r.stock),s=c&&D.stocks[c];if(s&&s[1]&&s[1]!==r.current){r.current=s[1];if(r.entry)r.pct=parseFloat(((s[1]-r.entry)/r.entry*100).toFixed(2));ch++;}});if(ch)saveRecs(R);}
 
 /* ── 묶음 사기 (수량 계산) ── */
-const COMP={liq5:['현행 5',x=>x.rank!=null&&x.rank<5],liq3:['현행 3',x=>x.rank!=null&&x.rank<3],lag:['후발 3',x=>x.lag]};
+const COMP={liq5:['현행 5',x=>x.rank!=null&&x.rank<5],mix5:['섞어서 5종목',x=>!!x.mix],liq3:['현행 3',x=>x.rank!=null&&x.rank<3],lag:['후발 3',x=>x.lag]};
+/* 섞어서 5종목 (12/17~): 테마마다 거래대금 순으로 한 종목씩 돌아가며 5개 · 위험 공시 제외 — 묶음 백테스트(12/16)에서 5종목이면 전체(평균 10.5종목)와 연 수익·낙폭이 비슷, 3종목 이하는 운의 폭이 커짐 */
+function markMix(list,n){const th=[...new Set(list.filter(x=>x.rank!=null).map(x=>x.theme))],L=th.map(t=>list.filter(x=>x.theme===t&&x.rank!=null&&!x.risk).sort((p,q)=>p.rank-q.rank));let k=0,i=0;while(k<n&&L.some(l=>i<l.length)){L.forEach(l=>{if(i<l.length&&k<n&&!l[i].mix){l[i].mix=true;k++;}});i++;}return list;}
 const BK={list:[],date:null,comp:'liq5',tp:1};
 function dartRisk(c){const z=(D&&D.dart&&D.dart.items&&D.dart.items[c])||[];return z.find(x=>x.k==='risk')||null;}
 function basketList(s){const out=[];
@@ -889,7 +891,7 @@ function basketList(s){const out=[];
   return out.filter(x=>x.px);}
 function bkSheet(){if(lagDays()){toast('데이터가 늦어서 오늘은 후보를 내지 않아요');return;}const s=bstate();if(!s||!s.prop){toast('오늘은 제안이 없어요');return;}
   const a=app(),acct=a.prefs.acct||0,V=verdict(s.pk),tc=recs().filter(isAct).reduce((x,r)=>x+(r.entry||0)*(r.qty||0),0),cash=acct?Math.max(acct-tc,0):0;
-  BK.list=basketList(s);BK.date=s.asOf;BK.comp=COMP[a.prefs.comp]?a.prefs.comp:'liq5';BK.tp=V.st==='pass'?1:Math.max(0,Math.min(100,a.prefs.testPct==null?25:a.prefs.testPct))/100;
+  BK.list=markMix(basketList(s),5);BK.date=s.asOf;BK.comp=COMP[a.prefs.comp]?a.prefs.comp:'liq5';BK.tp=V.st==='pass'?1:Math.max(0,Math.min(100,a.prefs.testPct==null?25:a.prefs.testPct))/100;
   if(!BK.list.length){toast('살 종목 목록이 없어요');return;}
   const def=acct?Math.round(Math.min(cash,acct/(s.maxB||2))*BK.tp):'';
   sheet('<h3>묶음 수량 계산 · '+md(s.asOf)+' 제안</h3>'
@@ -897,6 +899,7 @@ function bkSheet(){if(lagDays()){toast('데이터가 늦어서 오늘은 후보�
     +'<p class="note">기본 금액 = 운영 자금 ÷ 동시 묶음 수('+(s.maxB||2)+')'+(BK.tp<1?' × '+Math.round(BK.tp*100)+'%(검증 전 · 끝난 제안 '+V.n+'/'+VER_N+')':'')+(acct?' · 현금(추정) '+won(cash):'')+'</p>'
     +(ledger().halted?'<div class="warnbox">멈춤선에 닿은 상태예요. 재검토 전에는 새로 사지 않는 것이 규칙이에요.</div>':'')
     +'<div class="chips" style="margin:8px 0">'+Object.keys(COMP).map(k=>'<button class="fc '+(BK.comp===k?'on':'')+'" data-act="bkcomp" data-v="'+k+'">'+COMP[k][0]+'</button>').join('')+'</div>'
+    +'<p class="note" style="margin:0 0 6px">자금이 적으면 <b>섞어서 5종목</b>: 테마를 섞어 5개만 사도 3년 비교에서 전체를 산 것과 성적이 비슷했어요(연 +18% · 최대 낙폭 -28%). 3종목 이하는 운에 크게 좌우돼요.</p>'
     +(BK.list.some(x=>x.risk)?'<div class="warnbox">최근 위험 공시(유상증자·전환사채 등)가 있는 종목은 체크를 빼 두었어요. 원문을 보고 직접 정해 주세요.</div>':'')
     +'<div id="bk-sum" class="box sub" style="margin:8px 0"></div>'
     +BK.list.map((x,i)=>'<label class="row" style="padding:10px 0;gap:10px"><input type="checkbox" id="bk-c'+i+'" '+(COMP[BK.comp][1](x)&&!x.risk?'checked':'')+' style="width:20px;height:20px;accent-color:#7132F5"><span class="grow"><b style="font-size:15px">'+esc(nameOf(x.code))+'</b><span class="meta">'+esc(shortT(x.theme))+' · '+(x.rank!=null?'거래대금 '+(x.rank+1)+'위':'후발')+(x.state?' · '+esc(x.state):'')+(x.r5!=null?' · 5일 '+pct(x.r5):'')+(x.hot?' · <b style="color:var(--up)">추격 금지</b>':'')+(x.risk?' · <b style="color:var(--up)">'+esc(x.risk.lab)+'</b>':'')+'</span></span><span class="num meta" id="bk-q'+i+'" style="text-align:right"></span></label>').join('')
