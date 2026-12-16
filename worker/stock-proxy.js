@@ -9,11 +9,14 @@
  *   GET /status?code=005930          → 상태   { code, stat, halt }                    (KIS 전용, 51관리 52위험 53경고 54주의 58정지 59과열)
  *   GET /health                      → { ok, kis, scan }
  *   POST /scan                       → GitHub 스캔(volume-scan) 지금 실행  (GH_TOKEN 필요 · 10분에 한 번)
+ *   POST /morning                    → 아침 알림(morning) 지금 보내기 (시험용 · 10분에 한 번)
  *
- * 저녁 스캔 예약 (GitHub 예약 실행이 밀리거나 빠지는 문제 대비):
- *   Worker → Settings → Triggers → Cron Triggers 에 아래 3개 추가 (UTC 기준)
- *     50 11 * * 1-5   (KST 20:50)   ·   20 13 * * 1-5   (KST 22:20)   ·   0 21 * * 0-4   (KST 다음 날 06:00)
- *   예약 시각마다 scan/latest.json 기준일을 보고, 직전 영업일 종가가 아니면 그때만 스캔을 실행해요.
+ * 예약 실행 (GitHub 예약 실행이 밀리거나 빠지는 문제 대비):
+ *   Worker → Settings → Trigger events → Cron Triggers 에 아래 4개 (UTC 기준 · 요일은 영어 이름으로 — Cloudflare는 숫자가 GitHub과 달라요)
+ *     50 11 * * MON-FRI  (KST 평일 20:50)  ·  20 13 * * MON-FRI  (KST 22:20)  ·  0 21 * * SUN-THU  (KST 평일 새벽 06:00)
+ *       → 저녁 스캔: scan/latest.json 기준일이 직전 영업일 종가가 아니면 그때만 실행
+ *     40 22 * * SUN-THU  (KST 평일 아침 07:40)
+ *       → 아침 알림: morning 워크플로 실행 (텔레그램 · 받는 사람은 앱 설정의 텔레그램 ID)
  * GitHub 토큰: Settings → Variables and Secrets → Add → GH_TOKEN (Type: Secret)
  *   (github.com → Settings → Developer settings → Fine-grained tokens → 저장소 stock-tracker 하나만 · Actions: Read and write)
  *
@@ -118,9 +121,9 @@ async function cached(keyStr, maxAge, ctx, make) {
 
 /* ── 스캔 실행 (GitHub Actions workflow_dispatch) ── */
 const GH_REPO = "ideasoy79/stock-tracker";
-async function dispatchScan(env) {
+async function dispatchScan(env, wf = "volume-scan.yml") {
   const repo = env.GH_REPO || GH_REPO;
-  const r = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/volume-scan.yml/dispatches`, {
+  const r = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${wf}/dispatches`, {
     method: "POST",
     headers: { Authorization: `Bearer ${env.GH_TOKEN}`, Accept: "application/vnd.github+json", "User-Agent": "stock-tracker-worker", "X-GitHub-Api-Version": "2022-11-28" },
     body: JSON.stringify({ ref: "main" }),
@@ -145,8 +148,8 @@ async function scanBase(env) {
   const m = head.match(/"baseDate"\s*:\s*"(\d{4}-\d{2}-\d{2})"/);
   return m ? m[1] : null;
 }
-async function scanLock(ctx, sec) {           // 10분 안에 다시 누르면 막음
-  const cache = caches.default, key = new Request("https://cache.local/scan-lock");
+async function scanLock(ctx, sec, name = "scan") {           // 10분 안에 다시 누르면 막음
+  const cache = caches.default, key = new Request("https://cache.local/" + name + "-lock");
   if (await cache.match(key)) return false;
   ctx.waitUntil(cache.put(key, new Response("1", { headers: { "Cache-Control": `public, max-age=${sec}` } })));
   return true;
@@ -155,6 +158,10 @@ async function scanLock(ctx, sec) {           // 10분 안에 다시 누르면 �
 export default {
   async scheduled(event, env, ctx) {
     if (!env.GH_TOKEN) return;
+    if (/^40 22 /.test(event.cron || "")) {     // 아침 알림 (KST 07:40)
+      if (await scanLock(ctx, 600, "morning")) await dispatchScan(env, "morning.yml");
+      return;
+    }
     const base = await scanBase(env), want = expectedBase();
     if (base && base >= want) return;          // 이미 최신이면 아무것도 안 함
     if (!(await scanLock(ctx, 600))) return;
@@ -176,6 +183,14 @@ export default {
         if (!(await scanLock(ctx, 600))) return json({ error: "10분 안에 이미 실행했어요. 조금 뒤 다시 눌러 주세요", busy: true }, 429);
         await dispatchScan(env);
         return json({ ok: true, want: expectedBase() });
+      }
+
+      if (url.pathname === "/morning") {
+        if (request.method !== "POST") return json({ error: "POST로 보내 주세요" }, 405);
+        if (!env.GH_TOKEN) return json({ error: "GH_TOKEN이 등록되지 않았어요", setup: true }, 501);
+        if (!(await scanLock(ctx, 600, "morning"))) return json({ error: "10분 안에 이미 보냈어요", busy: true }, 429);
+        await dispatchScan(env, "morning.yml");
+        return json({ ok: true, morning: true });
       }
 
       if (url.pathname === "/ohlc") {
@@ -218,6 +233,6 @@ export default {
     } catch (e) {
       return json({ error: String(e.message || e), code }, 502);
     }
-    return json({ error: "not found", usage: ["/ohlc?code=005930", "/investor?code=005930", "/status?code=005930", "/health", "POST /scan"] }, 404);
+    return json({ error: "not found", usage: ["/ohlc?code=005930", "/investor?code=005930", "/status?code=005930", "/health", "POST /scan", "POST /morning"] }, 404);
   },
 };
