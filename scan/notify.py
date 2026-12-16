@@ -3,6 +3,7 @@
 텔레그램 알림 — python scan/notify.py evening | intraday | test
 
 evening  : 저녁 스캔 직후 3~6줄 요약 (시장 상태 · 테마 묶음 · 할 일 · 손절 근접 · 새 개선 알림)
+morning  : 평일 아침 07:40 (Worker 예약 → morning 워크플로) 오늘 판정 · 5종목 구성 · 내 묶음 정리일 · 감시 조건 · 일정
 intraday : 장중 30분마다 보유 종목 손절선 이탈 점검 + 테마 묶음 정리일 아침 알림 (같은 건 하루 1번만)
 test     : 연결 확인 메시지
 
@@ -84,13 +85,13 @@ def users():
                 nt = ((d.get("app") or {}).get("notify") or {})
                 if nt.get("chatId") and nt.get("on", True):
                     out.append({"uid": doc.id, "chat": str(nt["chatId"]).strip(), "records": d.get("records") or [],
-                                "name": d.get("userName") or ""})
+                                "name": d.get("userName") or "", "app": d.get("app") or {}})
             print(f"[알림] 받는 사람 {len(out)}명 (Firebase)", flush=True)
             return out
         except Exception as e:
             print(f"[알림] Firebase 읽기 실패: {e}", flush=True)
     chat = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-    return [{"uid": "owner", "chat": chat, "records": [], "name": ""}] if chat else []
+    return [{"uid": "owner", "chat": chat, "records": [], "name": "", "app": {}}] if chat else []
 
 
 def state_get(uid):
@@ -280,6 +281,155 @@ def intraday(js):
         state_set(u["uid"], st)
 
 
+# ───────── 아침 알림 (평일 07:40 · Worker 예약 실행 → morning 워크플로) ─────────
+WD = "월화수목금토일"
+EV_PRESET = [{"d": "2027-01-06", "e": "2027-01-09", "t": "CES 2027"},
+             {"d": "2027-01-29", "e": "2027-02-23", "t": "롯데손해보험 감자 거래정지 (보유 종목)"}]
+MIX_N = 5          # 묶음 백테스트(12/16): 현행 15종목 중 5종목만 사도 연 +18%·낙폭 -28% ≈ 전부(+18%·-27%), 3종목 이하는 운의 폭이 커짐
+
+
+def prev_td(day):
+    """day(ISO) 직전 거래일"""
+    from datetime import date as _d
+    x = _d.fromisoformat(day) - timedelta(days=1)
+    while x.weekday() >= 5 or x.isoformat() in KRX_HOLI:
+        x -= timedelta(days=1)
+    return x.isoformat()
+
+
+def short(t):
+    return re.sub(r"\s*\(.*\)\s*$", "", t or "").strip()
+
+
+def won(v):
+    return f"{v:,.0f}원" if v else "?"
+
+
+def mix5(js, n=MIX_N):
+    """오늘 묶음에서 테마를 섞어 n종목: 테마마다 거래대금 순서대로 한 종목씩 돌아가며 · 위험 공시 종목은 빼고 따로 표시"""
+    pk = ((js.get("themes") or {}).get("picks")) or {}
+    dt = ((js.get("dart") or {}).get("items")) or {}
+    risk = {}
+    lists = []
+    for x in pk.get("today") or []:
+        lst = []
+        for m in x.get("top") or []:
+            rk = [z for z in dt.get(m["code"], []) if z.get("k") == "risk"]
+            if rk:
+                risk[m["code"]] = rk[0]["lab"]
+            else:
+                lst.append(dict(m, theme=short(x["theme"]), hot=(x.get("ret5") or 0) > 20))
+        lists.append(lst)
+    out, i = [], 0
+    while len(out) < n and any(i < len(l) for l in lists):
+        for l in lists:
+            if i < len(l) and len(out) < n and l[i]["code"] not in {o["code"] for o in out}:
+                out.append(l[i])
+        i += 1
+    total = len({m["code"] for x in pk.get("today") or [] for m in x.get("top") or []})
+    return out, risk, total
+
+
+def cond_lines(app, js):
+    st = js.get("stocks") or {}
+    out, inv = [], []
+    for c in app.get("cond") or []:
+        nm = c.get("name") or (st.get(c.get("code")) or [c.get("code")])[0]
+        if c.get("inv"):
+            inv.append(nm)
+            continue
+        if c.get("fail") or not c.get("stop"):
+            continue
+        px = (st.get(c.get("code")) or [None, None])[1]
+        if not px:
+            out.append(f"· {nm} 진입 {won(c.get('entry'))} / 목표 {won(c.get('target'))} / 손절 {won(c.get('stop'))}")
+            continue
+        e, hi, t, s_ = c.get("entry"), c.get("entryHi"), c.get("target"), c.get("stop")
+        tag = ""
+        if px < s_:
+            tag = " ⚠ 손절선 아래 마감"
+        elif e and (e * 0.97 <= px <= (hi or e) * 1.03):
+            tag = " ← 진입가 근처"
+        elif t and px >= t:
+            tag = " ← 목표가 도달"
+        out.append(f"· {nm} 종가 {won(px)} · 진입 {won(e)}{'~' + format(hi, ',') if hi else ''} · 목표 {won(t)} · 손절 {won(s_)}{tag}")
+    if inv:
+        out.append("· 무효(손절선 이탈 · 새 값 필요): " + ", ".join(inv))
+    return out
+
+
+def event_lines(app, today):
+    from datetime import date as _d
+    end = (_d.fromisoformat(today) + timedelta(days=7)).isoformat()
+    evs = EV_PRESET + [x for x in (app.get("events") or []) if x.get("d")]
+    out = []
+    for x in sorted(evs, key=lambda x: x["d"]):
+        e = x.get("e") or x["d"]
+        if x["d"] <= end and e >= today:
+            out.append(f"· {x['d'][5:].replace('-', '/')}" + (f"~{e[5:].replace('-', '/')}" if e != x["d"] else "") + f" {x.get('t', '')}")
+    return out[:5]
+
+
+def morning(js):
+    now = datetime.now(KST)
+    today = now.strftime("%Y-%m-%d")
+    if now.weekday() >= 5 or today in KRX_HOLI:
+        print("[아침] 오늘은 장이 쉬는 날 → 건너뜀", flush=True)
+        return
+    want, base = prev_td(today), js.get("baseDate") or ""
+    pk = ((js.get("themes") or {}).get("picks")) or {}
+    hold = pk.get("hold", 10)
+    head = f"[생각콩 트래커 · 아침] {today[5:].replace('-', '/')}({WD[now.weekday()]})"
+    body = []
+    if base < want:
+        body.append(f"▶ 판정 보류 — 데이터가 {base[5:].replace('-', '/')} 종가예요(직전 거래일 {want[5:].replace('-', '/')}). "
+                    "오늘은 새로 사지 않고, 앱에서 '지금 다시 계산'을 눌러 주세요.")
+        picks = []
+    elif pk.get("rest"):
+        body.append(f"▶ 쉬기 — 시장 필터를 통과하지 못했어요({pk.get('restWhy') or '약세'} · 테마 평균 60일 {pk.get('mkt60', 0):+.1f}% · 20일 {pk.get('mkt20', 0):+.1f}%). 새로 사지 않아요.")
+        picks = []
+    else:
+        picks, risk, total = mix5(js)
+        th = " · ".join(short(x["theme"]) for x in pk.get("today") or [])
+        if picks:
+            body.append(f"▶ 묶음 제안 — {th} (전체 {total}종목)")
+            body.append(f"▶ 자금이 적으면 이 {len(picks)}종목 (테마를 섞어서 · 5종목이면 전체를 산 것과 3년 성적이 비슷했어요)")
+            for k, m in enumerate(picks, 1):
+                body.append(f" {k}. {(js.get('names') or {}).get(m['code']) or (js.get('stocks') or {}).get(m['code'], [m['code']])[0]} "
+                            f"{won(m.get('close'))} · {m['theme']} · 5일 {m.get('ret5', 0):+.1f}%"
+                            + (f" · {m['state']}" if m.get("state") else "") + (" · 추격 금지" if m.get("hot") else ""))
+            if risk:
+                nm = js.get("names") or {}
+                body.append("  위험 공시로 뺀 종목: " + ", ".join(f"{nm.get(c, c)}({l})" for c, l in risk.items()) + " → 원문 확인")
+            body.append("  다음 날 시가에 사고, 산 날부터 10거래일째 정리 · 자리(동시 묶음 수)·멈춤선은 앱에서 확인")
+        else:
+            body.append(f"▶ 묶음 제안은 있지만 살 수 있는 종목이 없어요 ({th} · 20일선 +10% 넘거나 위험 공시)")
+    us = js.get("us") or []
+    for u in users():
+        st = state_get(u["uid"])
+        if st.get("morningDay") == today:
+            continue
+        lines = [head, f"{base[5:].replace('-', '/')} 종가 기준", ""] + body
+        for b, n, d in my_baskets(u["records"], today, hold):
+            if d >= hold:
+                lines.append(f"▶ 오늘 정리일: {b[5:].replace('-', '/')} 묶음 {n}종목 → 장 마감 전에 정리")
+            elif d == hold - 1:
+                lines.append(f"▶ 내일 정리: {b[5:].replace('-', '/')} 묶음 {n}종목")
+        cl = cond_lines(u.get("app") or {}, js)
+        if cl:
+            lines += ["", "▶ 감시 조건 (15:20에 앱에서 체크)"] + cl
+        ev = event_lines(u.get("app") or {}, today)
+        if ev:
+            lines += ["", "▶ 7일 안 일정"] + ev
+        if us:
+            lines += ["", "미국(" + (us[0].get("date") or "") + "): " + " · ".join(f"{x['name']} {x['chg']:+.1f}%" for x in us[:3]) + " (참고)"]
+        lines += ["", "규칙 계산값이에요. 사고팔기는 직접 판단하고, 손절선은 꼭 지켜 주세요.", APP_URL]
+        if send(u["chat"], "\n".join(lines)):
+            st["morningDay"] = today
+            state_set(u["uid"], st)
+    print(f"[아침] 판정 {'보류' if base < want else '쉬기' if pk.get('rest') else '제안'} · 5종목 {len(picks)}개", flush=True)
+
+
 def test():
     us = users()
     for u in us:
@@ -293,4 +443,4 @@ if __name__ == "__main__":
         print("[알림] TELEGRAM_BOT_TOKEN 없음 → 건너뜀")
         sys.exit(0)
     js = latest()
-    {"evening": lambda: evening(js), "intraday": lambda: intraday(js), "test": test}.get(mode, lambda: evening(js))()
+    {"evening": lambda: evening(js), "intraday": lambda: intraday(js), "morning": lambda: morning(js), "test": test}.get(mode, lambda: evening(js))()
