@@ -8,7 +8,8 @@
 
 뉴스 출처 (둘 중 되는 쪽)
 1) 네이버 검색 API (권장, 무료 하루 25,000회): GitHub Secrets 에 NAVER_CLIENT_ID · NAVER_CLIENT_SECRET
-   발급: developers.naver.com › Application › 애플리케이션 등록 › 사용 API '검색' 선택
+   발급(2026-07-31~): 네이버 클라우드 콘솔 › NAVER API HUB › Application 등록 › NAVER 검색 '뉴스' 체크 › 인증 정보
+   (예전 developers.naver.com 키도 2027-06-30까지 동작 — 자동으로 알맞은 주소를 고름)
 2) 키가 없으면 구글 뉴스 RSS (키 필요 없음, 비공식이라 막히면 빈 목록)
 
 실패해도 스캔·앱은 그대로 동작 (news = None 또는 빈 목록)
@@ -41,10 +42,24 @@ def _when(s):
         return None
 
 
+# 2026-07-31부터 검색 API 신규 키는 네이버 클라우드 NAVER API HUB에서만 발급 → 주소·헤더가 다름
+# 새 키(HUB)로 먼저 부르고, 401·403이면 예전 개발자센터 주소로 다시 부름 (예전 키는 2027-06-30까지)
+HUB = ("https://naverapihub.apigw.ntruss.com/search/v1/news", "X-NCP-APIGW-API-KEY-ID", "X-NCP-APIGW-API-KEY")
+LEGACY = ("https://openapi.naver.com/v1/search/news.json", "X-Naver-Client-Id", "X-Naver-Client-Secret")
+_ep = []
+
+
 def _naver(q, n, cid, sec):
-    r = requests.get("https://openapi.naver.com/v1/search/news.json",
-                     params={"query": q, "display": n, "sort": "date"},
-                     headers={"X-Naver-Client-Id": cid, "X-Naver-Client-Secret": sec}, timeout=10)
+    r = None
+    for url, hk, hs in (_ep or [HUB, LEGACY]):
+        r = requests.get(url, params={"query": q, "display": n, "sort": "date", "format": "json"},
+                         headers={hk: cid, hs: sec}, timeout=10)
+        if r.status_code in (401, 403) and not _ep:
+            continue
+        if r.status_code == 200 and not _ep:
+            _ep.append((url, hk, hs))
+            print(f"[뉴스] 네이버 {'API HUB' if url == HUB[0] else '개발자센터'} 키로 연결", flush=True)
+        break
     if r.status_code != 200:
         raise RuntimeError(f"네이버 {r.status_code} {r.text[:80]}")
     out = []
