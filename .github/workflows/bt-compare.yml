@@ -1,0 +1,36 @@
+# 묶음 종목 수 비교 백테스트 — Actions 탭에서 [Run workflow]로 실행 (20~40분)
+name: bt-compare
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install requests pandas lxml
+      - name: 묶음 종목 수 비교 (약 3년)
+        env:
+          KIS_APPKEY: ${{ secrets.KIS_APPKEY }}
+          KIS_APPSECRET: ${{ secrets.KIS_APPSECRET }}
+        run: python scan/bt_compare.py
+      - name: 결과 저장(커밋)
+        run: |
+          git config user.name  "tracker-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add scan/bt_compare.json
+          git diff --cached --quiet && echo "변경 없음" && exit 0
+          git commit -m "bt-compare: $(date -u +%F)"
+          for i in 1 2 3; do
+            git pull --rebase -X theirs origin main && git push && exit 0
+            echo "push 재시도 $i"; sleep 5
+          done
+          exit 1
