@@ -1,0 +1,25 @@
+# 아침 알림 — 평일 07:40 Cloudflare Worker 예약 실행이 이 워크플로를 부름 (GitHub 예약 실행은 밀려서 쓰지 않음)
+# 직접 시험: Actions → morning → Run workflow
+name: morning
+
+on:
+  workflow_dispatch:
+
+jobs:
+  morning:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 아침 알림 (봇 토큰이 없으면 건너뜀)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          FIREBASE_SA: ${{ secrets.FIREBASE_SA }}
+        run: |
+          if [ -z "$TELEGRAM_BOT_TOKEN" ]; then echo "봇 토큰 없음 → 건너뜀"; exit 0; fi
+          pip install -q requests firebase-admin
+          python scan/notify.py morning
